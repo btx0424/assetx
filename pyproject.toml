@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "assetx"
-version = "0.1.0"
+version = "0.1.1"
 description = "Compose and transform MuJoCo (MJCF) robot models."
 readme = "README.md"
 license = { text = "MIT" }

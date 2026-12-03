@@ -115,10 +115,10 @@ def test_tarball_extracts_subdirectory(tmp_path, origin, monkeypatch) -> None:
                 arcname = f"r-{sha}/robot/{path.relative_to(repo / 'robot').as_posix()}"
                 tar.add(path, arcname=arcname)
 
-    def fake_http_download(url: str, dest: Path, *, timeout: float = 30.0) -> None:
-        if "codeload.github.com" not in url:
-            raise RuntimeError(f"unexpected download URL: {url}")
-        shutil.copy2(archive, dest)
+        def fake_http_download(url: str, dest: Path, **_kwargs) -> None:
+            if "codeload.github.com" not in url:
+                raise RuntimeError(f"unexpected download URL: {url}")
+            shutil.copy2(archive, dest)
 
     monkeypatch.setattr(fetch, "_http_download", fake_http_download)
 

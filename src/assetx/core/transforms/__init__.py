@@ -12,6 +12,7 @@ from assetx.core.transforms.edit import (
     RemoveSceneSettings,
     RemoveSensors,
     RenameBodies,
+    SetInertials,
 )
 from assetx.core.transforms.simplification import (
     AABBFit,
@@ -68,6 +69,7 @@ __all__ = [
     "RemoveSensors",
     "RemoveSubtrees",
     "RenameBodies",
+    "SetInertials",
     "ReplaceCylinderWithCapsule",
     "RoundedWheelFit",
     "SelectSubtree",

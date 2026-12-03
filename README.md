@@ -137,7 +137,9 @@ uv run assetx render spot                          # -> artifacts/spot/preview/{
   colored per body. On a headless machine set `MUJOCO_GL=egl`. The images are
   not part of a cooked bundle and do not affect the staleness hash.
 - **Vendor cache.** Pinned vendor trees are fetched once into
-  `$ASSETX_CACHE_DIR/vendor/` (default `~/.cache/assetx/vendor/`).
+  `$ASSETX_CACHE_DIR/vendor/` (default `~/.cache/assetx/vendor/`). A TTY
+  download shows a progress bar (tqdm if installed, else a one-line counter).
+  Set `ASSETX_NO_PROGRESS=1` to silence it.
 - **Unreliable networks.** Fetching tries one `codeload.github.com` tarball
   first, then the GitHub Trees API plus per-file `raw.githubusercontent.com`
   downloads, then a sparse, blob-filtered `git` fetch of just that directory,
@@ -196,9 +198,15 @@ apps add their own), then assemble and rename EE links / add a `grasp_point`:
 from assetx import Compose, RemoveActuators, RemoveSensors
 
 Compose([
-    RemoveSensors(names=[".*pos", ".*torque", "imu.*"]),
+    RemoveSensors(names=[".*"]),  # includes unnamed vendor IMU/touch sensors
     RemoveActuators(names=[".*"]),
 ]).transform(MujocoAsset.from_file("a2.xml"))
+
+# Replace body mass properties from a measured tensor (ixx iyy izz ixy ixz iyz):
+from assetx import SetInertials
+SetInertials({
+    "base_link": (16.7, (0.0, 0.0, -0.005), (0.08, 0.55, 0.57, 0.0, 0.0, 0.0)),
+})
 ```
 
 ## USD export without Isaac Sim

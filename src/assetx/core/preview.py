@@ -484,6 +484,7 @@ def _launch_viser_preview(
             slider.on_update(_on_update)
             sliders[joint.name] = slider
 
+    show_visual = server.gui.add_checkbox("Show visual geoms", initial_value=True)
     show_collision = server.gui.add_checkbox("Show collision geoms", initial_value=True)
     collision_opacity = server.gui.add_slider(
         "Collision opacity",
@@ -513,6 +514,13 @@ def _launch_viser_preview(
         for node in geom_nodes:
             if node.is_collision:
                 node.handle.opacity = opacity
+
+    @show_visual.on_update
+    def _toggle_visual(_event: Any) -> None:
+        visible = bool(show_visual.value)
+        for node in geom_nodes:
+            if not node.is_collision:
+                node.handle.visible = visible
 
     @show_collision.on_update
     def _toggle_collision(_event: Any) -> None:

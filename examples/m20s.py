@@ -9,7 +9,6 @@ in half-length; a capsule would add hemispherical caps and make a 23 cm tire.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 
 from assetx import (
@@ -23,7 +22,6 @@ from assetx import (
     RemoveSceneSettings,
     RemoveSensors,
     ReplaceCylinderWithCapsule,
-    Transform,
     launch_preview,
 )
 from assetx.fetch import add_fetch_argument, fetch_method_from_args
@@ -38,25 +36,12 @@ DEEP_M20S = (
 M20S_MJCF = "M20S.xml"
 
 
-class _RemoveUnnamedSensors(Transform):
-    """Drop sensors that ``RemoveSensors`` cannot match because they have no name."""
-
-    def transform(self, asset: MujocoAsset) -> MujocoAsset:
-        spec = asset.spec.copy()
-        for sensor in list(spec.sensors):
-            if not sensor.name:
-                spec.delete(sensor)
-        spec.compile()
-        return replace(asset, spec=spec)
-
-
 def build_m20s(vendor_dir: Path) -> MujocoAsset:
     return Compose(
         [
             NormalizeGeomNames(),
             NormalizeJointNames(),
             RemoveSensors(names=[".*"]),
-            _RemoveUnnamedSensors(),
             RemoveActuators(names=[".*"]),
             RemoveSceneSettings(),
             RemoveGeoms(["floor"]),

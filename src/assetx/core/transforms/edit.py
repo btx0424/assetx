@@ -13,9 +13,10 @@ from assetx.core.transforms.base import Transform
 
 
 def _name_matches(name: str, patterns: list[str]) -> bool:
-    """Return True if ``name`` fully matches any regex in ``patterns``."""
-    if not name:
-        return False
+    """Return True if ``name`` fully matches any regex in ``patterns``.
+
+    Empty names are eligible, so ``".*"`` also drops unnamed sensors.
+    """
     return any(re.fullmatch(pat, name) is not None for pat in patterns)
 
 
@@ -35,10 +36,14 @@ class RemoveJoints(Transform):
 class RemoveSensors(Transform):
     """Delete sensors whose names match any of the given regex patterns.
 
+    Unnamed sensors match ``".*"`` (and any other pattern that matches the
+    empty string). Vendor MJCF often ships IMU/touch sensors with no name.
+
     Example
     -------
     ::
 
+        RemoveSensors(names=[".*"])  # strip all sensors, including unnamed
         RemoveSensors(names=[".*pos", ".*torque", "imu.*"])
     """
 
@@ -423,6 +428,61 @@ class RenameBodies(Transform):
         for actuator in spec.actuators:
             if actuator.trntype == mujoco.mjtTrn.mjTRN_BODY:
                 actuator.target = _new(actuator.target)
+        spec.compile()
+        return replace(asset, spec=spec)
+
+
+class SetInertials(Transform):
+    """Replace named bodies' explicit inertials.
+
+    Values are ``{name: (mass, com, (ixx, iyy, izz, ixy, ixz, iyz))}`` in the
+    body frame. The full tensor is stored as principal axes (``inertia`` +
+    ``iquat``) with ``explicitinertial`` set so later geom edits do not
+    overwrite mass properties.
+
+    Example
+    -------
+    ::
+
+        SetInertials({
+            "base_link": (16.7, (0.0, 0.0, -0.005), (0.08, 0.55, 0.57, 0.0, 0.0, 0.0)),
+        })
+    """
+
+    def __init__(
+        self,
+        inertials: dict[
+            str,
+            tuple[
+                float,
+                tuple[float, float, float],
+                tuple[float, float, float, float, float, float],
+            ],
+        ],
+    ) -> None:
+        self.inertials = inertials
+
+    def transform(self, asset: MujocoAsset) -> MujocoAsset:
+        spec = asset.spec.copy()
+        for name, (mass, com, tensor) in self.inertials.items():
+            body = spec.body(name)
+            if body is None:
+                raise ValueError(f"SetInertials: no body {name!r}")
+            ixx, iyy, izz, ixy, ixz, iyz = tensor
+            matrix = np.array(
+                [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=float
+            )
+            values, axes = np.linalg.eigh(matrix)
+            if float(np.linalg.det(axes)) < 0.0:
+                axes = axes.copy()
+                axes[:, 0] *= -1.0
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, axes.flatten())
+            body.mass = float(mass)
+            body.ipos = tuple(float(v) for v in com)
+            body.inertia = tuple(float(v) for v in values)
+            body.iquat = tuple(float(v) for v in quat)
+            body.explicitinertial = True
         spec.compile()
         return replace(asset, spec=spec)
 

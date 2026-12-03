@@ -29,6 +29,74 @@ _USER_AGENT = "assetx-fetch/0.1"
 _HTTP_TIMEOUT = 30.0
 _TARBALL_TIMEOUT = 600.0
 _FETCH_ERRORS = (OSError, http.client.HTTPException, RuntimeError, urllib.error.URLError)
+_CHUNK = 64 * 1024
+
+
+def _progress_enabled() -> bool:
+    if os.environ.get("ASSETX_NO_PROGRESS") == "1":
+        return False
+    return sys.stderr.isatty()
+
+
+def _format_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024.0 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+class _Progress:
+    """TTY progress bar; no-op when stderr is not a terminal."""
+
+    def __init__(self, total: int | None, desc: str, *, unit: str = "it") -> None:
+        self.total = total
+        self.desc = desc
+        self.unit = unit
+        self.n = 0
+        self._enabled = _progress_enabled()
+        self._tqdm = None
+        if self._enabled:
+            try:
+                from tqdm import tqdm
+            except ImportError:
+                pass
+            else:
+                self._tqdm = tqdm(
+                    total=total,
+                    desc=desc,
+                    unit=unit,
+                    unit_scale=(unit == "B"),
+                    file=sys.stderr,
+                    leave=True,
+                )
+
+    def update(self, n: int = 1) -> None:
+        self.n += n
+        if self._tqdm is not None:
+            self._tqdm.update(n)
+        elif self._enabled:
+            if self.unit == "B":
+                current = _format_bytes(self.n)
+                total = _format_bytes(self.total) if self.total else "?"
+            else:
+                current = str(self.n)
+                total = str(self.total) if self.total is not None else "?"
+            sys.stderr.write(f"\r{self.desc}: {current}/{total} {self.unit}   ")
+            sys.stderr.flush()
+
+    def close(self) -> None:
+        if self._tqdm is not None:
+            self._tqdm.close()
+        elif self._enabled:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    def __enter__(self) -> "_Progress":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)
@@ -131,11 +199,30 @@ def _http_get_json(url: str) -> object:
         ) from exc
 
 
-def _http_download(url: str, dest: Path, *, timeout: float = _HTTP_TIMEOUT) -> None:
+def _http_download(
+    url: str,
+    dest: Path,
+    *,
+    timeout: float = _HTTP_TIMEOUT,
+    label: str | None = None,
+    progress: bool = True,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as out:
-        shutil.copyfileobj(response, out)
+        if not progress:
+            shutil.copyfileobj(response, out)
+            return
+        length = response.headers.get("Content-Length")
+        total = int(length) if length and length.isdigit() else None
+        desc = label or dest.name
+        with _Progress(total, desc, unit="B") as bar:
+            while True:
+                chunk = response.read(_CHUNK)
+                if not chunk:
+                    break
+                out.write(chunk)
+                bar.update(len(chunk))
 
 
 def _list_subdir_files(ref: GitHubDirRef) -> list[str]:
@@ -202,6 +289,8 @@ def download_github_dir(
         return dest_path
 
     fetch_method = resolve_fetch_method(method)
+    if _progress_enabled():
+        print(f"Fetching {ref.page_url()} ({fetch_method})", file=sys.stderr)
     try:
         files, used_method = _fetch_vendor_dir(ref, dest_path, fetch_method)
     except FileNotFoundError:
@@ -289,7 +378,12 @@ def _download_tarball(ref: GitHubDirRef, dest: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="assetx-tarball-") as tmp:
         tmp_path = Path(tmp)
         archive = tmp_path / "archive.tar.gz"
-        _http_download(url, archive, timeout=_TARBALL_TIMEOUT)
+        _http_download(
+            url,
+            archive,
+            timeout=_TARBALL_TIMEOUT,
+            label=f"{ref.owner}/{ref.repo}@{ref.ref[:12]} tarball",
+        )
         extract_root = tmp_path / "extract"
         extract_root.mkdir()
         with tarfile.open(archive, "r:gz") as tar:
@@ -321,15 +415,18 @@ def _download_http(ref: GitHubDirRef, dest: Path) -> int:
     _reset_dir(dest)
     prefix = ref.path.strip("/")
     files = _list_subdir_files(ref)
-    for repo_path in files:
-        rel = repo_path[len(prefix) :].lstrip("/") if prefix else repo_path
-        if not rel:
-            continue
-        raw_url = (
-            f"https://raw.githubusercontent.com/{ref.owner}/{ref.repo}/"
-            f"{urllib.parse.quote(ref.ref)}/{urllib.parse.quote(repo_path, safe='/')}"
-        )
-        _http_download(raw_url, dest / rel)
+    with _Progress(len(files), f"{ref.owner}/{ref.repo} files", unit="file") as bar:
+        for repo_path in files:
+            rel = repo_path[len(prefix) :].lstrip("/") if prefix else repo_path
+            if not rel:
+                bar.update(1)
+                continue
+            raw_url = (
+                f"https://raw.githubusercontent.com/{ref.owner}/{ref.repo}/"
+                f"{urllib.parse.quote(ref.ref)}/{urllib.parse.quote(repo_path, safe='/')}"
+            )
+            _http_download(raw_url, dest / rel, progress=False)
+            bar.update(1)
     return len(files)
 
 
@@ -351,6 +448,8 @@ def _download_git(ref: GitHubDirRef, dest: Path) -> int:
         with tempfile.TemporaryDirectory(prefix="assetx-git-") as tmp:
             work = Path(tmp)
             try:
+                if _progress_enabled():
+                    print(f"git fetch {url} @ {ref.ref}", file=sys.stderr)
                 _git("init", "-q", cwd=work)
                 _git("remote", "add", "origin", url, cwd=work)
                 if prefix:
