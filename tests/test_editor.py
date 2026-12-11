@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import textwrap
 
@@ -11,7 +12,11 @@ from scipy.spatial.transform import Rotation as sRot
 from assetx import (
     AddDummyBody,
     AddSite,
+    ApproximateWithAABB,
+    ApproximateWithCapsule,
+    ApproximateWithSphere,
     Compose,
+    EditableApprox,
     EditablePose,
     MujocoAsset,
     RenameBodies,
@@ -21,6 +26,7 @@ from assetx import (
     write_recipe_params,
 )
 from assetx.core.editor import (
+    PoseHistory,
     build_recipe_asset,
     descendant_body_ids,
     load_recipe_module,
@@ -338,3 +344,167 @@ def test_load_and_reload_recipe_module(tmp_path: Path) -> None:
     mujoco.mj_forward(model2, data2)
     bid2 = mujoco.mj_name2id(model2, mujoco.mjtObj.mjOBJ_BODY, "arm_arm_root")
     np.testing.assert_allclose(data2.xpos[bid2], [0.25, -0.1, 0.3], atol=1e-6)
+
+
+def test_pose_history_undo_redo_and_branching() -> None:
+    p0 = {"arm_mount": {"pos": [0.0, 0.0, 0.1]}}
+    p1 = {"arm_mount": {"pos": [0.1, 0.0, 0.1]}}
+    p2 = {"arm_mount": {"pos": [0.2, 0.0, 0.1]}}
+    p3 = {"arm_mount": {"pos": [0.3, 0.0, 0.1]}}
+
+    hist = PoseHistory(p0, max_len=3)
+    assert not hist.can_undo
+    assert not hist.can_redo
+    assert hist.undo() is None
+    assert hist.redo() is None
+
+    # Duplicate push is a no-op.
+    assert hist.push(p0) is False
+    assert hist.push(p1) is True
+    assert hist.push(p2) is True
+    assert hist.can_undo and not hist.can_redo
+
+    # Undo back to p1 then p0.
+    assert hist.undo() == p1
+    assert hist.can_undo and hist.can_redo
+    assert hist.undo() == p0
+    assert not hist.can_undo and hist.can_redo
+
+    # Redo to p1, then branch with p3 (clears p2 from redo stack).
+    assert hist.redo() == p1
+    assert hist.push(p3) is True
+    assert not hist.can_redo
+    assert hist.undo() == p1
+    assert hist.redo() == p3
+
+    # max_len enforcement.
+    p4 = {"arm_mount": {"pos": [0.4, 0.0, 0.1]}}
+    hist.push(p4)  # stack now [p1, p3, p4]
+    assert hist.undo() == p3
+    assert hist.undo() == p1
+    assert hist.undo() is None
+
+
+def _approx_source_asset(tmp_path: Path) -> MujocoAsset:
+    xml = tmp_path / "approx.xml"
+    xml.write_text(
+        """<mujoco model="approx">
+  <worldbody>
+    <body name="base_link">
+      <geom name="leg" type="capsule" fromto="0 0 0 0 0 0.2" size="0.03"/>
+      <geom name="box" type="box" size="0.05 0.04 0.03"/>
+      <geom name="ball" type="sphere" size="0.04"/>
+    </body>
+  </worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+    return MujocoAsset.from_file(xml)
+
+
+def test_approximate_transforms_record_editable_approx(tmp_path: Path) -> None:
+    asset = _approx_source_asset(tmp_path)
+    out = Compose(
+        [
+            ApproximateWithCapsule(
+                [["leg"]],
+                names=["leg_cap"],
+                radius_scale=0.6,
+                coverage_quantile=0.95,
+                param="uleg_capsules",
+            ),
+            ApproximateWithAABB(
+                [["box"]],
+                names=["box_aabb"],
+                size_scale=1.1,
+                param="box_aabb",
+            ),
+            ApproximateWithSphere(
+                [["ball"]],
+                names=["ball_sph"],
+                radius_scale=0.9,
+                param="wheel",
+            ),
+        ]
+    ).transform(asset)
+    approxs: list[EditableApprox] = out.metadata["editable_approximations"]
+    assert approxs == [
+        EditableApprox(param="uleg_capsules", kind="capsule", targets=("leg_cap",)),
+        EditableApprox(param="box_aabb", kind="aabb", targets=("box_aabb",)),
+        EditableApprox(param="wheel", kind="sphere", targets=("ball_sph",)),
+    ]
+    r_hi = float(out.spec.geom("leg_cap").size[0])
+    tighter = ApproximateWithCapsule(
+        [["leg"]],
+        names=["leg_cap"],
+        radius_scale=0.3,
+        coverage_quantile=0.95,
+        param="uleg_capsules",
+    ).transform(asset)
+    r_lo = float(tighter.spec.geom("leg_cap").size[0])
+    assert r_lo < r_hi
+
+
+def test_params_roundtrip_approx_scalars(tmp_path: Path) -> None:
+    recipe = tmp_path / "recipe.py"
+    recipe.write_text(
+        textwrap.dedent(
+            """\
+            PARAMS = {
+                "uleg_capsules": {
+                    "radius_scale": 0.6,
+                    "coverage_quantile": 0.95,
+                },
+            }
+            """
+        ),
+        encoding="utf-8",
+    )
+    params = read_recipe_params(recipe)
+    params["uleg_capsules"]["radius_scale"] = 1.23456
+    write_recipe_params(recipe, params, precision=4)
+    reread = read_recipe_params(recipe)
+    assert reread["uleg_capsules"]["radius_scale"] == 1.2346
+    assert reread["uleg_capsules"]["coverage_quantile"] == 0.95
+
+
+def test_spot_recipe_editable_approximations() -> None:
+    from assetx.fetch import parse_github_dir_url
+    from assetx.vendor import cache_dir
+
+    recipe = Path(__file__).resolve().parents[1] / "examples" / "spot.py"
+    params = read_recipe_params(recipe)
+    assert set(params) >= {"uleg_capsules", "lleg_capsules"}
+
+    mod = load_recipe_module(recipe)
+    ref = parse_github_dir_url(mod.MENAGERIE_SPOT)
+    vendor = cache_dir() / "vendor" / f"{ref.owner}__{ref.repo}__{ref.ref}" / ref.path
+    artifacts = (
+        Path(__file__).resolve().parents[1]
+        / "artifacts"
+        / "vendor"
+        / "boston_dynamics_spot"
+    )
+    if not (vendor / "spot.xml").is_file():
+        vendor = artifacts
+    if not (vendor / "spot.xml").is_file():
+        pytest.skip(f"Spot vendor MJCF not cached at {vendor}")
+
+    mod.fetch_vendor = lambda *a, **k: vendor
+    mod._VENDOR_CACHE.clear()
+    asset = build_recipe_asset(mod, params)
+    approxs = {a.param: a for a in asset.metadata["editable_approximations"]}
+    assert set(approxs) == {"uleg_capsules", "lleg_capsules"}
+    assert approxs["uleg_capsules"].kind == "capsule"
+    assert "fl_uleg_collision0" in approxs["uleg_capsules"].targets
+
+    r0 = float(asset.spec.geom("fl_uleg_collision0").size[0])
+    scaled = copy.deepcopy(params)
+    scaled["uleg_capsules"]["radius_scale"] = (
+        float(params["uleg_capsules"]["radius_scale"]) * 2.0
+    )
+    asset2 = build_recipe_asset(mod, scaled)
+    r1 = float(asset2.spec.geom("fl_uleg_collision0").size[0])
+    np.testing.assert_allclose(r1, 2.0 * r0, rtol=1e-5)
+

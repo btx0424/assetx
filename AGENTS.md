@@ -21,10 +21,10 @@ src/assetx/
       postprocess.py    # stdlib + pxr only; runs inside the converter env
   recipes/              # registered recipes (@recipe, pinned vendor SHA)
   cook.py               # cook()/check(): bundles + assetx.json staleness hash
-  cli.py                # `assetx` list / cook / status / preview
+  cli.py                # `assetx` list / cook / status / preview / edit
 tools/                  # argparse CLIs (+ optional viewer)
 tools/research/         # optional experiments ([research] extra)
-examples/               # one-off recipe scripts
+examples/               # PARAMS recipes (`build(params)` + `assetx edit`)
 artifacts/              # generated models (gitignored)
 ```
 
@@ -32,10 +32,11 @@ artifacts/              # generated models (gitignored)
 
 | Module | Responsibility |
 |--------|----------------|
-| `asset.py` | `MujocoAsset`, `JointCfg` |
+| `asset.py` | `MujocoAsset`, `JointCfg`, `EditablePose`, `EditableApprox` |
 | `assemble.py` | `assemble(parent, child, …)` |
 | `transforms/` | Unary `Transform` package (`base`, `topology`, `edit`, `simplification`) |
 | `preview.py` | `launch_preview` (lit viewer copy; not saved) |
+| `editor.py` | Interactive Viser recipe editor (`PARAMS` rewrite + live reload) |
 | `fetch.py` | Download a GitHub subdirectory into `artifacts/` (no full clone) |
 
 Import from `assetx` or `assetx.core`.
@@ -60,7 +61,7 @@ Collision geom names from USD→MJCF: `{body}_collision` / `{body}_collision{N}`
 | New MJCF transform | `core/transforms/` (`base` / `topology` / `edit` / `simplification`); re-export from `transforms/__init__.py`, `core/__init__.py`, and package `__init__.py` |
 | Assembly / asset I/O | `core/assemble.py` / `core/asset.py` |
 | Robot consumed by another project | `recipes/<family>.py` with `@recipe`, imported in `recipes/__init__.py` |
-| One-off recipe script | `examples/` |
+| One-off recipe script | `examples/` (`PARAMS` + `build(params)` + `param=` tags; see below) |
 | USD geom logic | `conversion/usd/geoms.py` |
 | USD→MJCF logic | `conversion/usd/robot.py`; keep `tools/usd2mjcf.py` as CLI only |
 | URDF↔MJCF | `conversion/urdf2mjcf.py` or `conversion/mjcf2urdf.py` |
@@ -79,10 +80,25 @@ uv sync --extra research
 uv run assetx list
 uv run assetx cook spot --out-root /tmp/cook
 uv run assetx status --out-root /tmp/cook
+uv run assetx edit examples/spot.py
 uv run examples/a2_piper.py --help
 uv run tools/usd2mjcf.py --help
 uv run tools/mjcf2usd.py --help
 ```
+
+## Interactive recipe editor
+
+`assetx edit <recipe.py>` (or `uv run examples/<name>.py --edit`) opens a Viser UI that rewrites only the top-level `PARAMS = { ... }` assignment. A recipe is editable when it defines:
+
+1. A top-level **literal** `PARAMS` dict (`ast.literal_eval` — no names or calls inside).
+2. `build(params=PARAMS) -> MujocoAsset` (or `build_recipe`). Cache vendor loads on the module so rebuilds stay fast.
+3. `param="<PARAMS key>"` on the ops you want gizmos/sliders for:
+   - `assemble` / `AddDummyBody` / `AddSite` — pose (`pos`, optional `rpy`)
+   - `ApproximateWithCapsule` / `AABB` / `Sphere` / `ConvexHull` — fit knobs (`radius_scale`, `coverage_quantile`, `scale`, …)
+
+Save (`Ctrl+S`) rewrites `PARAMS` in place. The file watcher live-reloads IDE edits. Undo/redo: `Ctrl+Z` / `Ctrl+Shift+Z`. Solver options (`impratio`, `integrator`, …) stay out of the asset (`RemoveSceneSettings`); the downstream sim owns them.
+
+Templates: `examples/a2_piper.py` (assemble + dummy body), `examples/spot.py` (capsule approximations).
 
 Never import `pxr` in code that `cook`/`save(save_usd=True)` runs in the calling process: AA calls it from Isaac venvs where Kit owns `pxr`. USD work goes through `conversion/usd/newton.run_in_converter_env`.
 

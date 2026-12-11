@@ -11,10 +11,13 @@ from assetx import (
     MujocoAsset,
     NormalizeGeomNames,
     RemoveActuators,
+    RemoveSceneSettings,
     RemoveSensors,
     RenameBodies,
     ReplaceCylinderWithCapsule,
+    add_editor_cli_options,
     assemble,
+    run_editor_if_requested,
 )
 from assetx.fetch import download_github_dir, add_fetch_argument, fetch_method_from_args
 
@@ -47,17 +50,20 @@ _VENDOR_CACHE: dict[str, MujocoAsset] = {}
 
 def load_a2(xml_path: str | Path) -> MujocoAsset:
     asset = MujocoAsset.from_file(xml_path)
-    # sensors and actuators should be added by downstream applications
-    # do not hard-code in the xml
+    # sensors, actuators, and solver options belong to downstream simulation.
     transform = Compose([
         RemoveSensors(names=[".*pos", ".*torque", "imu.*"]),
         RemoveActuators(names=[".*"]),
+        RemoveSceneSettings(),
     ])
     return transform.transform(asset)
 
 def load_piper(xml_path: str | Path) -> MujocoAsset:
     asset = MujocoAsset.from_file(xml_path)
-    transform = RemoveActuators(names=[".*"])
+    transform = Compose([
+        RemoveActuators(names=[".*"]),
+        RemoveSceneSettings(),
+    ])
     return transform.transform(asset)
 
 
@@ -79,6 +85,7 @@ def build_a2_piper(
     )
     transform = Compose(
         [
+            RemoveSceneSettings(),
             NormalizeGeomNames(),
             ReplaceCylinderWithCapsule(),
             EditBodies("arm_.*", gravcomp=0),
@@ -202,11 +209,6 @@ def main() -> None:
         help="Use the Viser browser preview instead of the MuJoCo viewer.",
     )
     parser.add_argument(
-        "--edit",
-        action="store_true",
-        help="Open the interactive Viser recipe editor for this script.",
-    )
-    parser.add_argument(
         "--port",
         type=int,
         default=8080,
@@ -217,16 +219,10 @@ def main() -> None:
         action="store_true",
         help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
-    if args.edit:
-        from assetx import launch_recipe_editor
-
-        launch_recipe_editor(
-            __file__,
-            port=args.port,
-            convex_hulls=args.convex_hulls,
-        )
+    if run_editor_if_requested(args, __file__):
         return
     fetch_method = fetch_method_from_args(args)
 

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import traceback
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -18,7 +19,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation as sRot
 
-from assetx.core.asset import EditablePose, MujocoAsset
+from assetx.core.asset import EditableApprox, EditablePose, MujocoAsset
 from assetx.core.preview import (
     _DEFAULT_COLLISION_OPACITY,
     _DEFAULT_FLOAT_CLEARANCE,
@@ -78,6 +79,77 @@ def _clean_float(value: float, precision: int) -> float:
     return 0.0 if rounded == 0.0 else rounded
 
 
+def _format_param_value(value: Any, precision: int) -> str:
+    if isinstance(value, float):
+        return repr(_clean_float(value, precision))
+    if isinstance(value, bool) or isinstance(value, int):
+        return repr(value)
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
+    ):
+        cleaned = [
+            _clean_float(x, precision) if isinstance(x, float) else x for x in value
+        ]
+        return repr(cleaned)
+    return repr(value)
+
+
+_APPROX_SLIDER_SPECS: dict[str, tuple[float, float, float]] = {
+    "radius_scale": (0.05, 2.0, 0.05),
+    "height_scale": (0.0, 2.0, 0.05),
+    "coverage_quantile": (0.51, 1.0, 0.01),
+    "size_scale": (0.05, 2.0, 0.05),
+    "scale": (0.05, 2.0, 0.05),
+}
+_APPROX_INT_SPECS: dict[str, tuple[int, int]] = {
+    "num_capsules": (1, 8),
+    "min_points_per_bin": (1, 32),
+}
+
+
+def _coerce_approx_value(original: Any, new: Any) -> Any:
+    if isinstance(original, bool):
+        return bool(new)
+    if isinstance(original, int) and not isinstance(original, bool):
+        return int(round(float(new)))
+    if isinstance(original, (list, tuple)):
+        return [_clean_float(v, 4) for v in new]
+    return _clean_float(new, 4)
+
+
+def _add_approx_field_widget(server: Any, name: str, value: Any) -> Any:
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
+    ):
+        return server.gui.add_vector3(
+            name,
+            initial_value=tuple(float(x) for x in value),
+            step=0.05,
+        )
+    if name in _APPROX_INT_SPECS or (
+        isinstance(value, int) and not isinstance(value, bool)
+    ):
+        lo, hi = _APPROX_INT_SPECS.get(name, (1, max(8, int(value))))
+        return server.gui.add_slider(
+            name,
+            min=float(lo),
+            max=float(max(hi, int(value))),
+            step=1.0,
+            initial_value=float(int(value)),
+        )
+    lo, hi, step = _APPROX_SLIDER_SPECS.get(
+        name, (0.0, max(2.0, float(value) * 2.0 if value else 1.0), 0.01)
+    )
+    current = float(value)
+    return server.gui.add_slider(
+        name,
+        min=min(lo, current),
+        max=max(hi, current),
+        step=step,
+        initial_value=current,
+    )
+
+
 def format_params_dict(params: dict[str, Any], *, precision: int = 4) -> str:
     """Format ``PARAMS`` as a clean, diff-friendly Python dict literal."""
     if not params:
@@ -87,16 +159,12 @@ def format_params_dict(params: dict[str, Any], *, precision: int = 4) -> str:
         if isinstance(entry, dict):
             lines.append(f"    {key!r}: {{")
             for field_name, field_val in entry.items():
-                if isinstance(field_val, (list, tuple)) and all(
-                    isinstance(x, (int, float)) for x in field_val
-                ):
-                    cleaned = [_clean_float(x, precision) for x in field_val]
-                    lines.append(f"        {field_name!r}: {cleaned!r},")
-                else:
-                    lines.append(f"        {field_name!r}: {field_val!r},")
+                lines.append(
+                    f"        {field_name!r}: {_format_param_value(field_val, precision)},"
+                )
             lines.append("    },")
         else:
-            lines.append(f"    {key!r}: {entry!r},")
+            lines.append(f"    {key!r}: {_format_param_value(entry, precision)},")
     lines.append("}")
     return "\n".join(lines)
 
@@ -140,6 +208,27 @@ def write_recipe_params(
     replacement = format_params_dict(params, precision=precision).encode("utf-8")
     updated_bytes = source_bytes[:start_byte] + replacement + source_bytes[end_byte:]
     path.write_text(updated_bytes.decode("utf-8"), encoding="utf-8")
+
+
+def add_editor_cli_options(parser: argparse.ArgumentParser) -> None:
+    """Add ``--edit`` (and document it) for example-script CLIs."""
+    parser.add_argument(
+        "--edit",
+        action="store_true",
+        help="Open the interactive Viser recipe editor for this script.",
+    )
+
+
+def run_editor_if_requested(args: Any, recipe_path: str | Path) -> bool:
+    """Launch the recipe editor when ``args.edit`` is set. Returns True if launched."""
+    if not getattr(args, "edit", False):
+        return False
+    launch_recipe_editor(
+        recipe_path,
+        port=int(getattr(args, "port", _DEFAULT_VISER_PORT)),
+        convex_hulls=bool(getattr(args, "convex_hulls", False)),
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +384,54 @@ class _DragSnapshot:
     items: list[tuple[Any, np.ndarray, np.ndarray]]  # (handle, pos0, rot0)
 
 
+class PoseHistory:
+    """Undo/redo stack of deep-copied ``PARAMS`` snapshots."""
+
+    def __init__(self, initial: dict[str, Any], *, max_len: int = 100) -> None:
+        self._max_len = max_len
+        self._stack: list[dict[str, Any]] = [copy.deepcopy(initial)]
+        self._index: int = 0
+
+    @property
+    def current(self) -> dict[str, Any]:
+        return copy.deepcopy(self._stack[self._index])
+
+    @property
+    def can_undo(self) -> bool:
+        return self._index > 0
+
+    @property
+    def can_redo(self) -> bool:
+        return self._index < len(self._stack) - 1
+
+    def push(self, params: dict[str, Any]) -> bool:
+        """Record a new snapshot if it differs from the current one."""
+        if params == self._stack[self._index]:
+            return False
+        del self._stack[self._index + 1 :]
+        self._stack.append(copy.deepcopy(params))
+        if len(self._stack) > self._max_len:
+            del self._stack[0]
+        self._index = len(self._stack) - 1
+        return True
+
+    def undo(self) -> dict[str, Any] | None:
+        if not self.can_undo:
+            return None
+        self._index -= 1
+        return self.current
+
+    def redo(self) -> dict[str, Any] | None:
+        if not self.can_redo:
+            return None
+        self._index += 1
+        return self.current
+
+    def reset(self, params: dict[str, Any]) -> None:
+        self._stack = [copy.deepcopy(params)]
+        self._index = 0
+
+
 def launch_recipe_editor(
     recipe_path: str | Path,
     *,
@@ -309,6 +446,9 @@ def launch_recipe_editor(
     - Drag 3D ``TransformControls`` gizmos or edit numeric fields to tune
       positions/orientations tagged with ``param=...`` on ``assemble``,
       ``AddDummyBody``, or ``AddSite``.
+    - Tune collision approximations tagged with ``param=...`` on
+      ``ApproximateWithCapsule`` / ``AABB`` / ``Sphere`` (``radius_scale``,
+      ``coverage_quantile``, …).
     - Click **Save PARAMS to recipe** to rewrite only ``PARAMS = { ... }`` in
       the ``.py`` file.
     - Edit and save the ``.py`` file in your IDE to live-reload the scene in
@@ -325,7 +465,7 @@ def launch_recipe_editor(
     )
     server.scene.add_grid("/ground", width=4.0, height=4.0, cell_size=0.25)
 
-    lock = threading.Lock()
+    lock = threading.RLock()
     state: dict[str, Any] = {
         "module": None,
         "params": {},
@@ -336,13 +476,16 @@ def launch_recipe_editor(
         "joints": [],
         "joint_values": {},
         "poses": [],
+        "approxs": [],
         "geom_nodes": [],
         "hull_nodes": [],
         "frame_nodes": {"link": [], "com": []},
         "gizmo_handles": {},
         "pose_inputs": {},  # param -> {"pos": handle, "rpy": handle | None}
+        "approx_inputs": {},  # param -> {field: handle}
         "joint_sliders": {},
         "poses_folder": None,
+        "approxs_folder": None,
         "joints_folder": None,
         "syncing_ui": False,
         "dirty_joints": False,
@@ -350,13 +493,42 @@ def launch_recipe_editor(
         "needs_reload": False,
         "last_mtime_ns": path.stat().st_mtime_ns,
         "drag": {},  # param -> _DragSnapshot
+        "history": PoseHistory({}),
+        "loaded_once": False,
     }
 
     # --- Persistent top-level controls ---
     status_md = server.gui.add_markdown(f"**Recipe:** `{path.name}` — loading...")
-    save_btn = server.gui.add_button("Save PARAMS to recipe", color="green")
+    save_btn = server.gui.add_button("Save PARAMS to recipe (Ctrl+S)", color="green")
+    undo_btn = server.gui.add_button("Undo (Ctrl+Z)", disabled=True)
+    redo_btn = server.gui.add_button("Redo (Ctrl+Shift+Z)", disabled=True)
     reload_btn = server.gui.add_button("Reload from disk")
     reset_btn = server.gui.add_button("Reset joints (qpos0)")
+
+    # Keyboard shortcuts via Viser's command palette API.
+    undo_cmd = server.gui.add_command(
+        "Undo pose edit",
+        hotkey="Z",
+        modifier="cmd/ctrl",
+        disabled=True,
+    )
+    redo_cmd = server.gui.add_command(
+        "Redo pose edit",
+        hotkey="Z",
+        modifier="cmd/ctrl+shift",
+        disabled=True,
+    )
+    redo_y_cmd = server.gui.add_command(
+        "Redo pose edit (Ctrl+Y)",
+        hotkey="Y",
+        modifier="cmd/ctrl",
+        disabled=True,
+    )
+    save_cmd = server.gui.add_command(
+        "Save PARAMS to recipe",
+        hotkey="S",
+        modifier="cmd/ctrl",
+    )
 
     with server.gui.add_folder("Display", expand_by_default=False):
         show_gizmos = server.gui.add_checkbox("Show pose gizmos", initial_value=True)
@@ -380,6 +552,42 @@ def launch_recipe_editor(
     def _set_status(msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         status_md.content = f"**Recipe:** `{path.name}` ({stamp})  \n{msg}"
+
+    def _sync_history_controls() -> None:
+        hist: PoseHistory = state["history"]
+        can_undo = hist.can_undo
+        can_redo = hist.can_redo
+        undo_btn.disabled = not can_undo
+        undo_cmd.disabled = not can_undo
+        redo_btn.disabled = not can_redo
+        redo_cmd.disabled = not can_redo
+        redo_y_cmd.disabled = not can_redo
+
+    def _sync_param_inputs() -> None:
+        state["syncing_ui"] = True
+        try:
+            for param_name, inputs in state["pose_inputs"].items():
+                entry = state["params"].get(param_name)
+                if not isinstance(entry, dict):
+                    continue
+                if "pos" in entry:
+                    inputs["pos"].value = tuple(float(v) for v in entry["pos"])
+                if inputs["rpy"] is not None and "rpy" in entry:
+                    inputs["rpy"].value = tuple(float(v) for v in entry["rpy"])
+            for param_name, inputs in state["approx_inputs"].items():
+                entry = state["params"].get(param_name)
+                if not isinstance(entry, dict):
+                    continue
+                for field_name, handle in inputs.items():
+                    if field_name not in entry:
+                        continue
+                    value = entry[field_name]
+                    if isinstance(value, (list, tuple)):
+                        handle.value = tuple(float(v) for v in value)
+                    else:
+                        handle.value = value
+        finally:
+            state["syncing_ui"] = False
 
     def _apply_display_toggles() -> None:
         vis_v = bool(show_visual.value)
@@ -473,12 +681,13 @@ def launch_recipe_editor(
         state["gizmo_handles"] = {}
 
     def _clear_dynamic_gui() -> None:
-        for key in ("poses_folder", "joints_folder"):
+        for key in ("poses_folder", "approxs_folder", "joints_folder"):
             folder = state[key]
             if folder is not None:
                 folder.remove()
                 state[key] = None
         state["pose_inputs"] = {}
+        state["approx_inputs"] = {}
         state["joint_sliders"] = {}
 
     def _rebuild_scene(*, rebuild_gui: bool) -> None:
@@ -503,6 +712,9 @@ def launch_recipe_editor(
             apply_rig_joint_values(model, data, prev_joint_values, joints)
 
         poses: list[EditablePose] = list(asset.metadata.get("editable_poses", ()))
+        approxs: list[EditableApprox] = list(
+            asset.metadata.get("editable_approximations", ())
+        )
 
         _clear_scene_handles()
 
@@ -589,6 +801,7 @@ def launch_recipe_editor(
         state["qpos0"] = qpos0
         state["joints"] = joints
         state["poses"] = poses
+        state["approxs"] = approxs
         state["geom_nodes"] = geom_nodes
         state["hull_nodes"] = hull_nodes
         state["frame_nodes"] = frame_nodes
@@ -615,54 +828,65 @@ def launch_recipe_editor(
                 _gizmo: Any,
                 _has_rpy: bool,
             ) -> None:
-                @_gizmo.on_drag_start
-                def _on_start(_ev: Any) -> None:
-                    with lock:
-                        m = state["model"]
-                        d = state["data"]
-                        if m is None or d is None:
-                            return
-                        g_pos0 = np.asarray(_gizmo.position, dtype=float).copy()
-                        g_rot0 = sRot.from_quat(
-                            np.asarray(_gizmo.wxyz, dtype=float), scalar_first=True
-                        ).as_matrix()
-                        items: list[tuple[Any, np.ndarray, np.ndarray]] = []
-                        if _pose.kind == "body":
-                            bid = mujoco.mj_name2id(
-                                m, mujoco.mjtObj.mjOBJ_BODY, _pose.target
-                            )
-                            if bid >= 0:
-                                desc = descendant_body_ids(m, bid)
-                                for node in (*state["geom_nodes"], *state["hull_nodes"]):
-                                    if int(m.geom_bodyid[node.geom_id]) in desc:
+                def _capture_snapshot() -> _DragSnapshot | None:
+                    m = state["model"]
+                    d = state["data"]
+                    if m is None or d is None:
+                        return None
+                    g_pos0 = np.asarray(_gizmo.position, dtype=float).copy()
+                    g_rot0 = sRot.from_quat(
+                        np.asarray(_gizmo.wxyz, dtype=float), scalar_first=True
+                    ).as_matrix()
+                    items: list[tuple[Any, np.ndarray, np.ndarray]] = []
+                    if _pose.kind == "body":
+                        bid = mujoco.mj_name2id(
+                            m, mujoco.mjtObj.mjOBJ_BODY, _pose.target
+                        )
+                        if bid >= 0:
+                            desc = descendant_body_ids(m, bid)
+                            for node in (*state["geom_nodes"], *state["hull_nodes"]):
+                                if int(m.geom_bodyid[node.geom_id]) in desc:
+                                    p0 = np.asarray(
+                                        node.handle.position, dtype=float
+                                    ).copy()
+                                    r0 = sRot.from_quat(
+                                        np.asarray(node.handle.wxyz, dtype=float),
+                                        scalar_first=True,
+                                    ).as_matrix()
+                                    items.append((node.handle, p0, r0))
+                            for nodes in state["frame_nodes"].values():
+                                for b_id, f_handle in nodes:
+                                    if b_id in desc:
                                         p0 = np.asarray(
-                                            node.handle.position, dtype=float
+                                            f_handle.position, dtype=float
                                         ).copy()
                                         r0 = sRot.from_quat(
-                                            np.asarray(node.handle.wxyz, dtype=float),
+                                            np.asarray(f_handle.wxyz, dtype=float),
                                             scalar_first=True,
                                         ).as_matrix()
-                                        items.append((node.handle, p0, r0))
-                                for nodes in state["frame_nodes"].values():
-                                    for b_id, f_handle in nodes:
-                                        if b_id in desc:
-                                            p0 = np.asarray(
-                                                f_handle.position, dtype=float
-                                            ).copy()
-                                            r0 = sRot.from_quat(
-                                                np.asarray(f_handle.wxyz, dtype=float),
-                                                scalar_first=True,
-                                            ).as_matrix()
-                                            items.append((f_handle, p0, r0))
-                        state["drag"][_pose.param] = _DragSnapshot(
-                            gizmo_pos0=g_pos0, gizmo_rot0=g_rot0, items=items
-                        )
+                                        items.append((f_handle, p0, r0))
+                    snap = _DragSnapshot(
+                        gizmo_pos0=g_pos0, gizmo_rot0=g_rot0, items=items
+                    )
+                    state["drag"][_pose.param] = snap
+                    return snap
 
                 @_gizmo.on_update
-                def _on_update(_ev: Any) -> None:
+                async def _on_gizmo_event(ev: Any) -> None:
+                    phase = getattr(ev, "phase", "update")
                     with lock:
                         if state["syncing_ui"]:
                             return
+                        if phase == "start":
+                            _capture_snapshot()
+                            return
+                        if phase == "end":
+                            state["drag"].pop(_pose.param, None)
+                            state["history"].push(state["params"])
+                            _sync_history_controls()
+                            state["needs_rebuild"] = True
+                            return
+
                         m = state["model"]
                         d = state["data"]
                         if m is None or d is None:
@@ -687,6 +911,8 @@ def launch_recipe_editor(
 
                         # Live-move subtree meshes during drag.
                         snap: _DragSnapshot | None = state["drag"].get(_pose.param)
+                        if snap is None:
+                            snap = _capture_snapshot()
                         if snap is not None and snap.items:
                             g_rot = sRot.from_quat(
                                 g_wxyz, scalar_first=True
@@ -708,12 +934,6 @@ def launch_recipe_editor(
                                     inputs["rpy"].value = tuple(new_entry["rpy"])
                             finally:
                                 state["syncing_ui"] = False
-
-                @_gizmo.on_drag_end
-                def _on_end(_ev: Any) -> None:
-                    with lock:
-                        state["drag"].pop(_pose.param, None)
-                        state["needs_rebuild"] = True
 
             _make_drag_callbacks(pose, gizmo, has_rpy)
 
@@ -760,7 +980,9 @@ def launch_recipe_editor(
                         def _bind_numeric(
                             _param: str, _pos_in: Any, _rpy_in: Any
                         ) -> None:
-                            def _on_num(_ev: Any) -> None:
+                            def _on_num(ev: Any) -> None:
+                                if getattr(ev, "client_id", None) is None:
+                                    return
                                 with lock:
                                     if state["syncing_ui"]:
                                         return
@@ -773,6 +995,8 @@ def launch_recipe_editor(
                                             _clean_float(v, 4) for v in _rpy_in.value
                                         ]
                                     state["params"][_param] = cur
+                                    state["history"].push(state["params"])
+                                    _sync_history_controls()
                                     state["needs_rebuild"] = True
 
                             _pos_in.on_update(_on_num)
@@ -784,6 +1008,58 @@ def launch_recipe_editor(
                             "pos": pos_input,
                             "rpy": rpy_input,
                         }
+
+            approxs_folder = server.gui.add_folder(
+                "Approximations", expand_by_default=True
+            )
+            state["approxs_folder"] = approxs_folder
+            with approxs_folder:
+                if not approxs:
+                    server.gui.add_markdown(
+                        "_No approximations tagged with `param=...`._"
+                    )
+                for approx in approxs:
+                    entry = state["params"].get(approx.param, {})
+                    if not isinstance(entry, dict) or not entry:
+                        continue
+                    target_hint = ", ".join(approx.targets[:4])
+                    if len(approx.targets) > 4:
+                        target_hint += ", …"
+                    with server.gui.add_folder(
+                        f"{approx.param} ({approx.kind})", expand_by_default=True
+                    ):
+                        server.gui.add_markdown(f"_geoms: `{target_hint}`_")
+                        field_handles: dict[str, Any] = {}
+                        for field_name, field_val in entry.items():
+                            handle = _add_approx_field_widget(
+                                server, field_name, field_val
+                            )
+                            field_handles[field_name] = handle
+
+                        def _bind_approx(
+                            _param: str, _handles: dict[str, Any]
+                        ) -> None:
+                            def _on_approx(ev: Any) -> None:
+                                if getattr(ev, "client_id", None) is None:
+                                    return
+                                with lock:
+                                    if state["syncing_ui"]:
+                                        return
+                                    cur = dict(state["params"].get(_param, {}))
+                                    for name, h in _handles.items():
+                                        cur[name] = _coerce_approx_value(
+                                            cur.get(name), h.value
+                                        )
+                                    state["params"][_param] = cur
+                                    state["history"].push(state["params"])
+                                    _sync_history_controls()
+                                    state["needs_rebuild"] = True
+
+                            for h in _handles.values():
+                                h.on_update(_on_approx)
+
+                        _bind_approx(approx.param, field_handles)
+                        state["approx_inputs"][approx.param] = field_handles
 
             joints_folder = server.gui.add_folder("Joints", expand_by_default=False)
             state["joints_folder"] = joints_folder
@@ -808,7 +1084,9 @@ def launch_recipe_editor(
                         hint=joint.kind,
                     )
 
-                    def _on_joint(_ev: Any) -> None:
+                    def _on_joint(ev: Any) -> None:
+                        if getattr(ev, "client_id", None) is None:
+                            return
                         with lock:
                             state["dirty_joints"] = True
 
@@ -823,9 +1101,16 @@ def launch_recipe_editor(
             params = read_recipe_params(path)
             state["module"] = module
             state["params"] = params
+            if state["loaded_once"]:
+                state["history"].push(params)
+            else:
+                state["history"].reset(params)
+                state["loaded_once"] = True
+            _sync_history_controls()
             _rebuild_scene(rebuild_gui=True)
             _set_status(
-                f"Loaded {len(state['poses'])} editable pose(s). "
+                f"Loaded {len(state['poses'])} pose(s), "
+                f"{len(state['approxs'])} approximation(s). "
                 "Drag gizmos or edit the file."
             )
         except Exception as exc:
@@ -833,8 +1118,7 @@ def launch_recipe_editor(
             print(f"[assetx edit] Reload error:\n{tb}", file=sys.stderr)
             _set_status(f"**Reload error:** `{type(exc).__name__}: {exc}`")
 
-    @save_btn.on_click
-    def _on_save(_ev: Any) -> None:
+    def _do_save(_ev: Any = None) -> None:
         with lock:
             params_copy = copy.deepcopy(state["params"])
         try:
@@ -846,6 +1130,34 @@ def launch_recipe_editor(
         except Exception as exc:
             print(f"[assetx edit] Save error: {exc}", file=sys.stderr)
             _set_status(f"**Save error:** `{type(exc).__name__}: {exc}`")
+
+    def _do_undo(_ev: Any = None) -> None:
+        with lock:
+            restored = state["history"].undo()
+            if restored is None:
+                return
+            state["params"] = restored
+            _sync_param_inputs()
+            _sync_history_controls()
+            state["needs_rebuild"] = True
+
+    def _do_redo(_ev: Any = None) -> None:
+        with lock:
+            restored = state["history"].redo()
+            if restored is None:
+                return
+            state["params"] = restored
+            _sync_param_inputs()
+            _sync_history_controls()
+            state["needs_rebuild"] = True
+
+    save_btn.on_click(_do_save)
+    save_cmd.on_trigger(_do_save)
+    undo_btn.on_click(_do_undo)
+    undo_cmd.on_trigger(_do_undo)
+    redo_btn.on_click(_do_redo)
+    redo_cmd.on_trigger(_do_redo)
+    redo_y_cmd.on_trigger(_do_redo)
 
     @reload_btn.on_click
     def _on_reload(_ev: Any) -> None:

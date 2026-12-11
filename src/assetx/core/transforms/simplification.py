@@ -7,7 +7,11 @@ import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation as sRot
 
-from assetx.core.asset import MujocoAsset
+from assetx.core.asset import (
+    EditableApprox,
+    MujocoAsset,
+    append_editable_approx,
+)
 from assetx.core.transforms._geom import (
     compile_asset_spec,
     geom_hull_points_world,
@@ -538,6 +542,7 @@ class ApproximateWithAABB(Transform):
         replace: bool = True,
         size_scale: float | tuple[float, float, float] = 1.0,
         rgba: tuple[float, float, float, float] | None = None,
+        param: str | None = None,
     ) -> None:
         if not groups:
             raise ValueError("ApproximateWithAABB requires at least one geom group")
@@ -558,6 +563,7 @@ class ApproximateWithAABB(Transform):
         self.replace = bool(replace)
         self.size_scale = scale
         self.rgba = rgba
+        self.param = param
         if self.names is not None and len(self.names) != len(self.groups):
             raise ValueError("names must have the same length as groups")
         if self.body_paths is not None and len(self.body_paths) != len(self.groups):
@@ -618,7 +624,17 @@ class ApproximateWithAABB(Transform):
             box.rgba = _default_approx_rgba(template, self.rgba)
 
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_approx(
+                metadata,
+                EditableApprox(
+                    param=self.param,
+                    kind="aabb",
+                    targets=tuple(name for _, name, _, _, _ in planned),
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 class ApproximateWithCapsule(Transform):
@@ -678,10 +694,11 @@ class ApproximateWithCapsule(Transform):
         radius_scale: float = 1.0,
         height_scale: float = 1.0,
         num_capsules: int = 1,
-    min_points_per_bin: int = 4,
+        min_points_per_bin: int = 4,
         coverage_quantile: float = 1.0,
-    rgba: tuple[float, float, float, float] | None = None,
-) -> None:
+        rgba: tuple[float, float, float, float] | None = None,
+        param: str | None = None,
+    ) -> None:
         if not groups:
             raise ValueError("ApproximateWithCapsule requires at least one geom group")
         for i, group in enumerate(groups):
@@ -711,6 +728,7 @@ class ApproximateWithCapsule(Transform):
         self.min_points_per_bin = int(min_points_per_bin)
         self.coverage_quantile = float(coverage_quantile)
         self.rgba = rgba
+        self.param = param
         if self.names is not None and len(self.names) != len(self.groups):
             raise ValueError("names must have the same length as groups")
         if self.body_paths is not None and len(self.body_paths) != len(self.groups):
@@ -786,7 +804,21 @@ class ApproximateWithCapsule(Transform):
                 capsule.rgba = _default_approx_rgba(template, self.rgba)
 
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_approx(
+                metadata,
+                EditableApprox(
+                    param=self.param,
+                    kind="capsule",
+                    targets=tuple(
+                        name
+                        for _, capsule_names, _, _, _ in planned
+                        for name in capsule_names
+                    ),
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 class ApproximateWithSphere(Transform):
@@ -840,6 +872,7 @@ class ApproximateWithSphere(Transform):
         radius_scale: float = 1.0,
         coverage_quantile: float = 1.0,
         rgba: tuple[float, float, float, float] | None = None,
+        param: str | None = None,
     ) -> None:
         if not groups:
             raise ValueError("ApproximateWithSphere requires at least one geom group")
@@ -859,6 +892,7 @@ class ApproximateWithSphere(Transform):
         self.radius_scale = float(radius_scale)
         self.coverage_quantile = float(coverage_quantile)
         self.rgba = rgba
+        self.param = param
         if self.names is not None and len(self.names) != len(self.groups):
             raise ValueError("names must have the same length as groups")
         if self.body_paths is not None and len(self.body_paths) != len(self.groups):
@@ -917,7 +951,17 @@ class ApproximateWithSphere(Transform):
             sphere.rgba = _default_approx_rgba(template, self.rgba)
 
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_approx(
+                metadata,
+                EditableApprox(
+                    param=self.param,
+                    kind="sphere",
+                    targets=tuple(name for _, name, _, _, _ in planned),
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 @dataclass(frozen=True)
@@ -1277,6 +1321,7 @@ class ApproximateWithConvexHull(Transform):
         replace: bool = True,
         scale: float | tuple[float, float, float] = 1.0,
         rgba: tuple[float, float, float, float] | None = None,
+        param: str | None = None,
     ) -> None:
         if not groups:
             raise ValueError(
@@ -1291,6 +1336,7 @@ class ApproximateWithConvexHull(Transform):
         self.replace = bool(replace)
         self.scale = _parse_scale_xyz(scale)
         self.rgba = rgba
+        self.param = param
         if self.names is not None and len(self.names) != len(self.groups):
             raise ValueError("names must have the same length as groups")
         if self.body_paths is not None and len(self.body_paths) != len(self.groups):
@@ -1361,4 +1407,14 @@ class ApproximateWithConvexHull(Transform):
             geoms_by_name[hull_name] = hull
 
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_approx(
+                metadata,
+                EditableApprox(
+                    param=self.param,
+                    kind="hull",
+                    targets=tuple(name for _, name, _, _, _, _ in planned),
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)

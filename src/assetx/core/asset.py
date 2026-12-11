@@ -127,6 +127,26 @@ def append_editable_pose(
 
 
 @dataclass(frozen=True)
+class EditableApprox:
+    """Metadata linking a collision approximation to a recipe param."""
+
+    param: str
+    kind: Literal["capsule", "aabb", "sphere", "hull"]
+    targets: tuple[str, ...]
+
+
+def append_editable_approx(
+    metadata: dict[str, Any], approx: EditableApprox
+) -> dict[str, Any]:
+    """Return a shallow copy of ``metadata`` with ``approx`` appended."""
+    updated = dict(metadata)
+    approxs = list(updated.get("editable_approximations", ()))
+    approxs.append(approx)
+    updated["editable_approximations"] = approxs
+    return updated
+
+
+@dataclass(frozen=True)
 class MujocoAsset:
     xml_path: Path
     spec: mujoco.MjSpec

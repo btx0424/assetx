@@ -1,9 +1,11 @@
-from assetx.core.asset import EditablePose, JointCfg, MujocoAsset
+from assetx.core.asset import EditableApprox, EditablePose, JointCfg, MujocoAsset
 from assetx.core.assemble import assemble
 from assetx.core.editor import (
+    add_editor_cli_options,
     format_params_dict,
     launch_recipe_editor,
     read_recipe_params,
+    run_editor_if_requested,
     write_recipe_params,
 )
 from assetx.core.preview import (
@@ -71,6 +73,7 @@ __all__ = [
     "FitRoundedWheels",
     "Compose",
     "EditBodies",
+    "EditableApprox",
     "EditablePose",
     "GeomsToBody",
     "JointCfg",
@@ -105,10 +108,12 @@ __all__ = [
     "fit_rounded_wheel",
     "fit_sphere",
     "split_capsule_fit",
+    "add_editor_cli_options",
     "format_params_dict",
     "launch_preview",
     "launch_recipe_editor",
     "read_recipe_params",
+    "run_editor_if_requested",
     "render_preview",
     "list_rig_joints",
     "write_recipe_params",

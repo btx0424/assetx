@@ -54,3 +54,46 @@ def test_visual_and_selective(tmp_path: Path) -> None:
     xml = RemoveSceneSettings(option=False).transform(asset).spec.to_xml()
     assert "<light" not in xml
     assert 'impratio="100"' in xml
+
+
+def test_assemble_does_not_warn_after_stripping_options(tmp_path: Path) -> None:
+    """Vendor ``<option>`` conflicts (impratio/integrator/cone) are attach warnings.
+
+    Strip them before ``assemble`` so the composed asset does not inherit a
+    solver config that belongs in the downstream simulator.
+    """
+    import warnings
+
+    from assetx import assemble
+
+    parent_xml = tmp_path / "parent.xml"
+    child_xml = tmp_path / "child.xml"
+    parent_xml.write_text(
+        """<mujoco model="parent">
+  <option impratio="1" integrator="Euler" cone="pyramidal"/>
+  <worldbody>
+    <body name="base_link"><geom name="g" type="box" size="0.1 0.1 0.1"/></body>
+  </worldbody>
+</mujoco>
+"""
+    )
+    child_xml.write_text(
+        """<mujoco model="child">
+  <option impratio="10" integrator="implicitfast" cone="elliptic"/>
+  <worldbody>
+    <body name="arm_root"><geom name="g" type="cylinder" size="0.03 0.05"/></body>
+  </worldbody>
+</mujoco>
+"""
+    )
+    parent = RemoveSceneSettings().transform(MujocoAsset.from_file(parent_xml))
+    child = RemoveSceneSettings().transform(MujocoAsset.from_file(child_xml))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        robot = assemble(parent, child, parent_link="base_link", child_prefix="arm_")
+    attach = [w for w in caught if "Attach conflict" in str(w.message)]
+    assert attach == []
+    xml = robot.spec.to_xml()
+    assert "<option" not in xml
+    assert "impratio" not in xml
+    assert "integrator" not in xml

@@ -28,7 +28,9 @@ from assetx import (
     RemoveSceneSettings,
     RemoveSensors,
     Transform,
+    add_editor_cli_options,
     launch_preview,
+    run_editor_if_requested,
 )
 from assetx.conversion.urdf2mjcf import urdf_to_mjcf
 from assetx.fetch import add_fetch_argument, fetch_method_from_args
@@ -43,6 +45,19 @@ UNITREE_AS2W = (
 AS2W_URDF = "as2w.urdf"
 
 _LEGS = ("FL", "FR", "RL", "RR")
+
+PARAMS = {
+    "calf_capsules": {
+        "radius_scale": 0.9,
+        "coverage_quantile": 0.95,
+    },
+    "foot_spheres": {
+        "radius_scale": 1.0,
+        "coverage_quantile": 1.0,
+    },
+}
+
+_VENDOR_CACHE: dict[str, object] = {}
 
 
 class _CollisionGeomGroup(Transform):
@@ -61,13 +76,29 @@ class _CollisionGeomGroup(Transform):
         return replace(asset, spec=spec)
 
 
+def _vendor_dir() -> Path:
+    cached = _VENDOR_CACHE.get("dir")
+    if cached is None:
+        cached = fetch_vendor(UNITREE_AS2W)
+        _VENDOR_CACHE["dir"] = cached
+    return Path(cached)  # type: ignore[arg-type]
+
+
 def _asset_from_urdf(vendor_dir: Path) -> MujocoAsset:
     xml_out = Path(tempfile.mkdtemp(prefix="assetx-as2w-")) / "as2w.xml"
     urdf_to_mjcf(vendor_dir / AS2W_URDF, out_xml=xml_out)
     return MujocoAsset.from_file(xml_out)
 
 
-def build_as2w(vendor_dir: Path) -> MujocoAsset:
+def build_as2w(
+    vendor_dir: Path,
+    params: dict[str, dict[str, float]] = PARAMS,
+    *,
+    base: MujocoAsset | None = None,
+) -> MujocoAsset:
+    calf = params["calf_capsules"]
+    foot = params["foot_spheres"]
+    source = base if base is not None else _asset_from_urdf(vendor_dir)
     return Compose(
         [
             NormalizeGeomNames(),
@@ -86,8 +117,9 @@ def build_as2w(vendor_dir: Path) -> MujocoAsset:
                 [[f"{leg}_calf_collision0"] for leg in _LEGS],
                 names=[f"{leg}_calf_collision0" for leg in _LEGS],
                 replace=True,
-                coverage_quantile=0.95,
-                radius_scale=0.9,
+                coverage_quantile=float(calf["coverage_quantile"]),
+                radius_scale=float(calf["radius_scale"]),
+                param="calf_capsules",
             ),
             FitRoundedWheels(
                 [[f"{leg}_foot_collision0"] for leg in _LEGS],
@@ -96,9 +128,23 @@ def build_as2w(vendor_dir: Path) -> MujocoAsset:
                 [[f"{leg}_foot_collision0"] for leg in _LEGS],
                 names=[f"{leg}_foot_collision0" for leg in _LEGS],
                 replace=True,
+                coverage_quantile=float(foot["coverage_quantile"]),
+                radius_scale=float(foot["radius_scale"]),
+                param="foot_spheres",
             ),
         ]
-    ).transform(_asset_from_urdf(vendor_dir))
+    ).transform(source)
+
+
+def build(params: dict[str, dict[str, float]] = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/as2w.py``."""
+    if "asset" not in _VENDOR_CACHE:
+        _VENDOR_CACHE["asset"] = _asset_from_urdf(_vendor_dir())
+    return build_as2w(
+        _vendor_dir(),
+        params=params,
+        base=_VENDOR_CACHE["asset"],  # type: ignore[arg-type]
+    )
 
 
 def main() -> None:
@@ -119,15 +165,18 @@ def main() -> None:
         "--port",
         type=int,
         default=8080,
-        help="Viser HTTP port when --viser is set (default: 8080).",
+        help="Viser HTTP port when --viser or --edit is set (default: 8080).",
     )
     parser.add_argument(
         "--convex-hulls",
         action="store_true",
-        help="With --viser, show MuJoCo collision-mesh convex hull wireframes.",
+        help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if run_editor_if_requested(args, __file__):
+        return
 
     vendor_dir = fetch_vendor(UNITREE_AS2W, method=fetch_method_from_args(args))
     print(f"Using AS2W vendor: {vendor_dir / AS2W_URDF}")

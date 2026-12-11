@@ -10,9 +10,12 @@ from assetx import (
     MujocoAsset,
     NormalizeGeomNames,
     RemoveActuators,
+    RemoveSceneSettings,
     RemoveSensors,
     RenameBodies,
+    add_editor_cli_options,
     assemble,
+    run_editor_if_requested,
 )
 from assetx.fetch import download_github_dir, add_fetch_argument, fetch_method_from_args
 
@@ -29,6 +32,18 @@ KINOVA_GITHUB = (
 )
 KINOVA_FILE = "gen3.xml"
 
+PARAMS = {
+    "arm_mount": {
+        "pos": [0.0, 0.0, 0.12],
+        "rpy": [0.0, 0.0, 0.0],
+    },
+    "grasp_point": {
+        "pos": [0.0, 0.0, 0.0615],
+    },
+}
+
+_VENDOR_CACHE: dict[str, MujocoAsset] = {}
+
 
 def load_b2(xml_path: str | Path) -> MujocoAsset:
     asset = MujocoAsset.from_file(xml_path)
@@ -37,29 +52,40 @@ def load_b2(xml_path: str | Path) -> MujocoAsset:
     transform = Compose([
         RemoveSensors(names=[".*pos", ".*vel", "imu.*"]),
         RemoveActuators(names=[".*"]),
+        RemoveSceneSettings(),
     ])
     return transform.transform(asset)
 
 
 def load_kinova(xml_path: str | Path) -> MujocoAsset:
     asset = MujocoAsset.from_file(xml_path)
-    transform = RemoveActuators(names=[".*"])
+    transform = Compose([
+        RemoveActuators(names=[".*"]),
+        RemoveSceneSettings(),
+    ])
     return transform.transform(asset)
 
 
-def build_b2_kinova(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
+def build_b2_kinova(
+    base: MujocoAsset,
+    arm: MujocoAsset,
+    params: dict[str, dict[str, list[float]]] = PARAMS,
+) -> MujocoAsset:
     """Mount Kinova Gen3 on B2 ``base_link``."""
+    arm_mount = params["arm_mount"]
+    grasp = params["grasp_point"]
     asset = assemble(
         parent=base,
         child=arm,
         parent_link="base_link",
         child_prefix="arm_",
-        # Top of the B2 torso; tweak after visual inspection.
-        translation=(0.0, 0.0, 0.12),
-        rotation=(0.0, 0.0, 0.0),
+        translation=tuple(arm_mount["pos"]),
+        rotation=tuple(arm_mount.get("rpy", (0.0, 0.0, 0.0))),
+        param="arm_mount",
     )
     transform = Compose(
         [
+            RemoveSceneSettings(),
             NormalizeGeomNames(),
             RenameBodies(
                 {
@@ -70,10 +96,11 @@ def build_b2_kinova(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
             AddDummyBody(
                 parent_path="ee_link",
                 name="grasp_point",
-                pos=(0.0, 0.0, 0.061525),
+                pos=tuple(grasp["pos"]),
                 align_to="world",
                 marker_size=0.01,
                 rgba=(1.0, 0.0, 0.0, 0.6),
+                param="grasp_point",
             ),
             GeomsToBody(["FL_calf_collision4"], "FL_foot", mass=0.05),
             GeomsToBody(["FR_calf_collision4"], "FR_foot", mass=0.05),
@@ -82,6 +109,29 @@ def build_b2_kinova(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
         ]
     )
     return transform.transform(asset)
+
+
+def build(params: dict[str, dict[str, list[float]]] = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/b2_kinova.py``."""
+    if "base" not in _VENDOR_CACHE:
+        b2_xml = _resolve_mjcf(
+            None,
+            github_url=B2_GITHUB,
+            vendor_dirname="b2_description_mujoco",
+            relative_xml=B2_FILE,
+            force_download=False,
+        )
+        _VENDOR_CACHE["base"] = load_b2(b2_xml)
+    if "arm" not in _VENDOR_CACHE:
+        kinova_xml = _resolve_mjcf(
+            None,
+            github_url=KINOVA_GITHUB,
+            vendor_dirname="kinova_gen3",
+            relative_xml=KINOVA_FILE,
+            force_download=False,
+        )
+        _VENDOR_CACHE["arm"] = load_kinova(kinova_xml)
+    return build_b2_kinova(_VENDOR_CACHE["base"], _VENDOR_CACHE["arm"], params=params)
 
 
 def _resolve_mjcf(
@@ -150,8 +200,17 @@ def main() -> None:
         action="store_true",
         help="Skip the MuJoCo viewer after export.",
     )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Viser HTTP port when --edit is set (default: 8080).",
+    )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if run_editor_if_requested(args, __file__):
+        return
     fetch_method = fetch_method_from_args(args)
 
     b2_xml = _resolve_mjcf(

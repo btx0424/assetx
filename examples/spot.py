@@ -5,7 +5,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from assetx import MujocoAsset, launch_preview
+from assetx import (
+    MujocoAsset,
+    add_editor_cli_options,
+    launch_preview,
+    run_editor_if_requested,
+)
 from assetx.core.transforms import (
     AddDummyBody,
     ApproximateWithCapsule,
@@ -29,8 +34,38 @@ MENAGERIE_SPOT = (
     "71f066ad0be9cd271f7ed58c030243ef157af9f4/boston_dynamics_spot"
 )
 
+PARAMS = {
+    "uleg_capsules": {
+        "radius_scale": 0.6,
+        "coverage_quantile": 0.95,
+    },
+    "lleg_capsules": {
+        "radius_scale": 0.9,
+        "coverage_quantile": 0.95,
+    },
+    "arm_capsules": {
+        "radius_scale": 1.0,
+        "coverage_quantile": 0.95,
+    },
+    "grasp_point": {
+        "pos": [0.18, 0.0, -0.02],
+    },
+}
 
-def _base_transforms() -> list[Transform]:
+_VENDOR_CACHE: dict[str, Path] = {}
+
+
+def _vendor_dir() -> Path:
+    cached = _VENDOR_CACHE.get("dir")
+    if cached is None:
+        cached = fetch_vendor(MENAGERIE_SPOT)
+        _VENDOR_CACHE["dir"] = cached
+    return cached
+
+
+def _base_transforms(params: dict[str, dict[str, object]] = PARAMS) -> list[Transform]:
+    uleg = params["uleg_capsules"]
+    lleg = params["lleg_capsules"]
     return [
         NormalizeGeomNames(),
         NormalizeJointNames(),
@@ -46,45 +81,63 @@ def _base_transforms() -> list[Transform]:
             [[f"{leg}_uleg_collision0"] for leg in ("fl", "fr", "hl", "hr")],
             names=[f"{leg}_uleg_collision0" for leg in ("fl", "fr", "hl", "hr")],
             replace=True,
-            coverage_quantile=0.95,
-            radius_scale=0.6,
+            coverage_quantile=float(uleg["coverage_quantile"]),
+            radius_scale=float(uleg["radius_scale"]),
+            param="uleg_capsules",
         ),
         ApproximateWithCapsule(
             [[f"{leg}_lleg_collision0"] for leg in ("fl", "fr", "hl", "hr")],
             names=[f"{leg}_lleg_collision0" for leg in ("fl", "fr", "hl", "hr")],
             replace=True,
-            coverage_quantile=0.95,
-            radius_scale=0.9,
+            coverage_quantile=float(lleg["coverage_quantile"]),
+            radius_scale=float(lleg["radius_scale"]),
+            param="lleg_capsules",
         ),
     ]
 
 
-def build_spot(vendor_dir: Path) -> MujocoAsset:
-    return Compose(_base_transforms()).transform(
+def build_spot(
+    vendor_dir: Path,
+    params: dict[str, dict[str, object]] = PARAMS,
+) -> MujocoAsset:
+    return Compose(_base_transforms(params)).transform(
         MujocoAsset.from_file(vendor_dir / "spot.xml")
     )
 
 
-def build_spot_arm(vendor_dir: Path) -> MujocoAsset:
+def build_spot_arm(
+    vendor_dir: Path,
+    params: dict[str, dict[str, object]] = PARAMS,
+) -> MujocoAsset:
+    arm = params["arm_capsules"]
+    grasp = params["grasp_point"]
     return Compose(
         [
-            *_base_transforms(),
+            *_base_transforms(params),
             ApproximateWithCapsule(
                 [["arm_link_hr0_collision0"], ["arm_link_el1_collision0"]],
                 names=["arm_link_hr0_collision0", "arm_link_el1_collision0"],
                 replace=True,
-                coverage_quantile=0.95,
+                coverage_quantile=float(arm["coverage_quantile"]),
+                radius_scale=float(arm["radius_scale"]),
+                param="arm_capsules",
             ),
             AddDummyBody(
                 parent_path="arm_link_wr1",
                 name="grasp_point",
-                pos=(0.18, 0.0, -0.02),
+                pos=tuple(float(x) for x in grasp["pos"]),  # type: ignore[arg-type]
                 align_to="world",
                 marker_size=0.01,
                 rgba=(1.0, 0.0, 0.0, 0.6),
+                param="grasp_point",
             ),
         ]
     ).transform(MujocoAsset.from_file(vendor_dir / "spot_arm.xml"))
+
+
+def build(params: dict[str, dict[str, object]] = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/spot.py`` (quadruped capsules)."""
+    return build_spot(_vendor_dir(), params=params)
 
 
 def main() -> None:
@@ -110,15 +163,18 @@ def main() -> None:
         "--port",
         type=int,
         default=8080,
-        help="Viser HTTP port when --viser is set (default: 8080).",
+        help="Viser HTTP port when --viser or --edit is set (default: 8080).",
     )
     parser.add_argument(
         "--convex-hulls",
         action="store_true",
-        help="With --viser, show MuJoCo collision-mesh convex hull wireframes.",
+        help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if run_editor_if_requested(args, __file__):
+        return
 
     vendor_dir = fetch_vendor(MENAGERIE_SPOT, method=fetch_method_from_args(args))
     if args.arm:

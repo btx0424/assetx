@@ -13,7 +13,9 @@ from assetx import (
     RemoveSceneSettings,
     RemoveSensors,
     ReplaceCylinderWithCapsule,
+    add_editor_cli_options,
     launch_preview,
+    run_editor_if_requested,
 )
 from assetx.fetch import add_fetch_argument, fetch_method_from_args
 from assetx.vendor import fetch_vendor
@@ -26,6 +28,10 @@ UNITREE_AS2 = (
 )
 AS2_MJCF = "as2.xml"
 
+PARAMS: dict = {}
+
+_VENDOR_CACHE: dict[str, Path] = {}
+
 _FOOT_GEOM_GROUPS = (
     ("FL", "FL_calf_collision3", "FL_calf_visual1"),
     ("FR", "FR_calf_collision3", "FR_calf_visual1"),
@@ -34,7 +40,16 @@ _FOOT_GEOM_GROUPS = (
 )
 
 
-def build_as2(vendor_dir: Path) -> MujocoAsset:
+def _vendor_dir() -> Path:
+    cached = _VENDOR_CACHE.get("dir")
+    if cached is None:
+        cached = fetch_vendor(UNITREE_AS2)
+        _VENDOR_CACHE["dir"] = cached
+    return cached
+
+
+def build_as2(vendor_dir: Path, params: dict = PARAMS) -> MujocoAsset:
+    del params  # no independent pose/approx params yet
     asset = MujocoAsset.from_file(vendor_dir / AS2_MJCF)
     transform = Compose([
         NormalizeGeomNames(),
@@ -51,6 +66,11 @@ def build_as2(vendor_dir: Path) -> MujocoAsset:
         ReplaceCylinderWithCapsule(),
     ])
     return transform.transform(asset)
+
+
+def build(params: dict = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/as2.py``."""
+    return build_as2(_vendor_dir(), params=params)
 
 
 def main() -> None:
@@ -71,15 +91,18 @@ def main() -> None:
         "--port",
         type=int,
         default=8080,
-        help="Viser HTTP port when --viser is set (default: 8080).",
+        help="Viser HTTP port when --viser or --edit is set (default: 8080).",
     )
     parser.add_argument(
         "--convex-hulls",
         action="store_true",
-        help="With --viser, show MuJoCo collision-mesh convex hull wireframes.",
+        help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if run_editor_if_requested(args, __file__):
+        return
 
     vendor_dir = fetch_vendor(UNITREE_AS2, method=fetch_method_from_args(args))
     print(f"Using AS2 vendor: {vendor_dir / AS2_MJCF}")

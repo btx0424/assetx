@@ -22,7 +22,9 @@ from assetx import (
     RemoveActuators,
     RemoveSceneSettings,
     RemoveSensors,
+    add_editor_cli_options,
     launch_preview,
+    run_editor_if_requested,
 )
 from assetx.fetch import add_fetch_argument, fetch_method_from_args
 from assetx.vendor import fetch_vendor
@@ -36,8 +38,17 @@ REBOT_ARM_DM = (
 )
 REBOT_ARM_MJCF = Path("mjcf") / "rebotarm_b601_colored.xml"
 
-# Vendor ``tcp`` site on ``end_link`` (parent-relative).
-_TCP_POS = (-0.105, 0.0, 0.0)
+PARAMS = {
+    "arm_hulls": {
+        "scale": 0.9,
+    },
+    "grasp_point": {
+        "pos": [-0.105, 0.0, 0.0],
+        "rpy": [0.0, 0.0, 0.0],
+    },
+}
+
+_VENDOR_CACHE: dict[str, object] = {}
 
 # Colored visual pieces per arm body (gripper already has collision meshes).
 _ARM_LINK_VISUALS: dict[str, tuple[str, ...]] = {
@@ -100,6 +111,14 @@ _SCENE_MATERIAL_NAMES = (
 _SCENE_TEXTURE_NAMES = ("floor_checker",)
 
 
+def _vendor_dir() -> Path:
+    cached = _VENDOR_CACHE.get("dir")
+    if cached is None:
+        cached = fetch_vendor(REBOT_ARM_DM)
+        _VENDOR_CACHE["dir"] = cached
+    return Path(cached)  # type: ignore[arg-type]
+
+
 def _load_robot(xml_path: Path) -> MujocoAsset:
     """Load the scene MJCF and keep only the arm under ``base_link``."""
     path = xml_path.resolve()
@@ -127,8 +146,19 @@ def _load_robot(xml_path: Path) -> MujocoAsset:
     return MujocoAsset(path, spec, meshdir)
 
 
-def build_rebot_arm(vendor_dir: Path) -> MujocoAsset:
-    asset = _load_robot(vendor_dir / REBOT_ARM_MJCF)
+def build_rebot_arm(
+    vendor_dir: Path,
+    params: dict[str, dict[str, object]] = PARAMS,
+    *,
+    base: MujocoAsset | None = None,
+) -> MujocoAsset:
+    from scipy.spatial.transform import Rotation as sRot
+
+    hull = params["arm_hulls"]
+    grasp = params["grasp_point"]
+    rpy = tuple(float(x) for x in grasp.get("rpy", (0.0, 0.0, 0.0)))  # type: ignore[arg-type]
+    quat = tuple(float(x) for x in sRot.from_euler("xyz", rpy).as_quat(scalar_first=True))
+    asset = base if base is not None else _load_robot(vendor_dir / REBOT_ARM_MJCF)
     return Compose(
         [
             NormalizeGeomNames(),
@@ -140,18 +170,32 @@ def build_rebot_arm(vendor_dir: Path) -> MujocoAsset:
                 [list(names) for names in _ARM_LINK_VISUALS.values()],
                 names=[f"{body}_collision0" for body in _ARM_LINK_VISUALS],
                 body_paths=list(_ARM_LINK_VISUALS),
-                scale=0.9,
+                scale=float(hull["scale"]),
+                param="arm_hulls",
             ),
             AddDummyBody(
                 parent_path="end_link",
                 name="grasp_point",
-                pos=_TCP_POS,
+                pos=tuple(float(x) for x in grasp["pos"]),  # type: ignore[arg-type]
+                quat=quat,
                 align_to=None,
                 marker_size=0.01,
                 rgba=(1.0, 0.0, 0.0, 0.6),
+                param="grasp_point",
             ),
         ]
     ).transform(asset)
+
+
+def build(params: dict[str, dict[str, object]] = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/rebot_arm.py``."""
+    if "asset" not in _VENDOR_CACHE:
+        _VENDOR_CACHE["asset"] = _load_robot(_vendor_dir() / REBOT_ARM_MJCF)
+    return build_rebot_arm(
+        _vendor_dir(),
+        params=params,
+        base=_VENDOR_CACHE["asset"],  # type: ignore[arg-type]
+    )
 
 
 def main() -> None:
@@ -172,15 +216,18 @@ def main() -> None:
         "--port",
         type=int,
         default=8080,
-        help="Viser HTTP port when --viser is set (default: 8080).",
+        help="Viser HTTP port when --viser or --edit is set (default: 8080).",
     )
     parser.add_argument(
         "--convex-hulls",
         action="store_true",
-        help="With --viser, show MuJoCo collision-mesh convex hull wireframes.",
+        help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
+    add_editor_cli_options(parser)
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if run_editor_if_requested(args, __file__):
+        return
 
     vendor_dir = fetch_vendor(REBOT_ARM_DM, method=fetch_method_from_args(args))
     print(f"Using reBot Arm vendor: {vendor_dir / REBOT_ARM_MJCF}")
