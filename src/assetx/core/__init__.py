@@ -1,5 +1,11 @@
-from assetx.core.asset import JointCfg, MujocoAsset
+from assetx.core.asset import EditablePose, JointCfg, MujocoAsset
 from assetx.core.assemble import assemble
+from assetx.core.editor import (
+    format_params_dict,
+    launch_recipe_editor,
+    read_recipe_params,
+    write_recipe_params,
+)
 from assetx.core.preview import (
     add_preview_ground,
     add_preview_light,
@@ -65,6 +71,7 @@ __all__ = [
     "FitRoundedWheels",
     "Compose",
     "EditBodies",
+    "EditablePose",
     "GeomsToBody",
     "JointCfg",
     "MergeBodies",
@@ -98,7 +105,11 @@ __all__ = [
     "fit_rounded_wheel",
     "fit_sphere",
     "split_capsule_fit",
+    "format_params_dict",
     "launch_preview",
+    "launch_recipe_editor",
+    "read_recipe_params",
     "render_preview",
     "list_rig_joints",
+    "write_recipe_params",
 ]

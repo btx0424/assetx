@@ -104,6 +104,29 @@ class JointCfg:
 
 
 @dataclass(frozen=True)
+class EditablePose:
+    """Metadata linking an assembled body, dummy body, or site to a recipe param."""
+
+    param: str
+    kind: Literal["body", "site"]
+    target: str
+    parent: str
+    align_to: str | None = None
+    has_rotation: bool = True
+
+
+def append_editable_pose(
+    metadata: dict[str, Any], pose: EditablePose
+) -> dict[str, Any]:
+    """Return a shallow copy of ``metadata`` with ``pose`` appended."""
+    updated = dict(metadata)
+    poses = list(updated.get("editable_poses", ()))
+    poses.append(pose)
+    updated["editable_poses"] = poses
+    return updated
+
+
+@dataclass(frozen=True)
 class MujocoAsset:
     xml_path: Path
     spec: mujoco.MjSpec

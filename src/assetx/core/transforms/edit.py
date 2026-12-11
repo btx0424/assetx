@@ -7,7 +7,12 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation as sRot
 
-from assetx.core.asset import JointCfg, MujocoAsset
+from assetx.core.asset import (
+    EditablePose,
+    JointCfg,
+    MujocoAsset,
+    append_editable_pose,
+)
 from assetx.core.transforms._geom import compile_asset_spec
 from assetx.core.transforms.base import Transform
 
@@ -185,6 +190,7 @@ class AddSite(Transform):
         size: tuple[float, float, float] = (0.005, 0.005, 0.005),
         type: str = "sphere",
         rgba: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0),
+        param: str | None = None,
     ) -> None:
         if type not in _MARKER_TYPE_MAP:
             raise ValueError(f"Invalid site type: {type}")
@@ -195,6 +201,7 @@ class AddSite(Transform):
         self.size = size
         self.type = _MARKER_TYPE_MAP[type]
         self.rgba = rgba
+        self.param = param
 
     def transform(self, asset: MujocoAsset) -> MujocoAsset:
         spec = asset.spec.copy()
@@ -210,7 +217,20 @@ class AddSite(Transform):
         site.type = self.type
         site.rgba = self.rgba
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_pose(
+                metadata,
+                EditablePose(
+                    param=self.param,
+                    kind="site",
+                    target=self.name,
+                    parent=self.body_path,
+                    align_to=None,
+                    has_rotation=True,
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 class AddDummyBody(Transform):
@@ -259,6 +279,7 @@ class AddDummyBody(Transform):
         marker_type: str = "sphere",
         rgba: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.6),
         geom_name: str | None = None,
+        param: str | None = None,
     ) -> None:
         if marker_type not in _MARKER_TYPE_MAP:
             raise ValueError(f"Invalid marker type: {marker_type}")
@@ -290,6 +311,7 @@ class AddDummyBody(Transform):
         self.marker_type = _MARKER_TYPE_MAP[marker_type]
         self.rgba = rgba
         self.geom_name = geom_name
+        self.param = param
 
     def _aligned_pose(
         self, asset: MujocoAsset, spec: mujoco.MjSpec
@@ -369,7 +391,20 @@ class AddDummyBody(Transform):
             geom.density = 0
 
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if self.param is not None:
+            metadata = append_editable_pose(
+                metadata,
+                EditablePose(
+                    param=self.param,
+                    kind="body",
+                    target=self.name,
+                    parent=self.parent_path,
+                    align_to=self.align_to,
+                    has_rotation=self.align_to is None,
+                ),
+            )
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 class RemoveGeoms(Transform):
@@ -429,7 +464,25 @@ class RenameBodies(Transform):
             if actuator.trntype == mujoco.mjtTrn.mjTRN_BODY:
                 actuator.target = _new(actuator.target)
         spec.compile()
-        return replace(asset, spec=spec)
+        metadata = asset.metadata
+        if "editable_poses" in metadata:
+            updated_poses = []
+            for pose in metadata["editable_poses"]:
+                updated_poses.append(
+                    replace(
+                        pose,
+                        target=_new(pose.target) if pose.kind == "body" else pose.target,
+                        parent=_new(pose.parent),
+                        align_to=(
+                            _new(pose.align_to)
+                            if pose.align_to not in (None, "world")
+                            else pose.align_to
+                        ),
+                    )
+                )
+            metadata = dict(metadata)
+            metadata["editable_poses"] = updated_poses
+        return replace(asset, spec=spec, metadata=metadata)
 
 
 class SetInertials(Transform):

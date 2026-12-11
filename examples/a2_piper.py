@@ -32,6 +32,18 @@ PIPER_GITHUB = (
 )
 PIPER_FILE = "piper.xml"
 
+PARAMS = {
+    "arm_mount": {
+        "pos": [0.05, 0.0, 0.1],
+        "rpy": [0.0, 0.0, 0.0],
+    },
+    "grasp_point": {
+        "pos": [0.1, 0.0, 0.0],
+    },
+}
+
+_VENDOR_CACHE: dict[str, MujocoAsset] = {}
+
 
 def load_a2(xml_path: str | Path) -> MujocoAsset:
     asset = MujocoAsset.from_file(xml_path)
@@ -49,14 +61,21 @@ def load_piper(xml_path: str | Path) -> MujocoAsset:
     return transform.transform(asset)
 
 
-def build_a2_piper(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
+def build_a2_piper(
+    base: MujocoAsset,
+    arm: MujocoAsset,
+    params: dict[str, dict[str, list[float]]] = PARAMS,
+) -> MujocoAsset:
+    arm_mount = params["arm_mount"]
+    grasp_point = params["grasp_point"]
     asset = assemble(
         parent=base,
         child=arm,
         parent_link="base_link",
         child_prefix="arm_",
-        translation=(0.05, 0.0, 0.10),
-        rotation=(0.0, 0.0, 0.0),
+        translation=tuple(arm_mount["pos"]),
+        rotation=tuple(arm_mount.get("rpy", (0.0, 0.0, 0.0))),
+        param="arm_mount",
     )
     transform = Compose(
         [
@@ -73,10 +92,11 @@ def build_a2_piper(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
             AddDummyBody(
                 parent_path="gripper_base",
                 name="grasp_point",
-                pos=(0.1, 0.0, 0.0),
+                pos=tuple(grasp_point["pos"]),
                 align_to="world",
                 marker_size=0.01,
                 rgba=(1.0, 0.0, 0.0, 0.6),
+                param="grasp_point",
             ),
             GeomsToBody(["FL_calf_collision4", "FL_calf_visual1"], "FL_foot", mass=0.05),
             GeomsToBody(["FR_calf_collision4", "FR_calf_visual1"], "FR_foot", mass=0.05),
@@ -85,6 +105,29 @@ def build_a2_piper(base: MujocoAsset, arm: MujocoAsset) -> MujocoAsset:
         ]
     )
     return transform.transform(asset)
+
+
+def build(params: dict[str, dict[str, list[float]]] = PARAMS) -> MujocoAsset:
+    """Recipe entrypoint for ``assetx edit examples/a2_piper.py``."""
+    if "base" not in _VENDOR_CACHE:
+        a2_xml = _resolve_mjcf(
+            None,
+            github_url=A2_GITHUB,
+            vendor_dirname="a2_description",
+            relative_xml=A2_FILE,
+            force_download=False,
+        )
+        _VENDOR_CACHE["base"] = load_a2(a2_xml)
+    if "arm" not in _VENDOR_CACHE:
+        piper_xml = _resolve_mjcf(
+            None,
+            github_url=PIPER_GITHUB,
+            vendor_dirname="agilex_piper",
+            relative_xml=PIPER_FILE,
+            force_download=False,
+        )
+        _VENDOR_CACHE["arm"] = load_piper(piper_xml)
+    return build_a2_piper(_VENDOR_CACHE["base"], _VENDOR_CACHE["arm"], params=params)
 
 
 def _resolve_mjcf(
@@ -159,18 +202,32 @@ def main() -> None:
         help="Use the Viser browser preview instead of the MuJoCo viewer.",
     )
     parser.add_argument(
+        "--edit",
+        action="store_true",
+        help="Open the interactive Viser recipe editor for this script.",
+    )
+    parser.add_argument(
         "--port",
         type=int,
         default=8080,
-        help="Viser HTTP port when --viser is set (default: 8080).",
+        help="Viser HTTP port when --viser or --edit is set (default: 8080).",
     )
     parser.add_argument(
         "--convex-hulls",
         action="store_true",
-        help="With --viser, show MuJoCo collision-mesh convex hull wireframes.",
+        help="With --viser/--edit, show MuJoCo collision-mesh convex hull wireframes.",
     )
     add_fetch_argument(parser)
     args = parser.parse_args()
+    if args.edit:
+        from assetx import launch_recipe_editor
+
+        launch_recipe_editor(
+            __file__,
+            port=args.port,
+            convex_hulls=args.convex_hulls,
+        )
+        return
     fetch_method = fetch_method_from_args(args)
 
     a2_xml = _resolve_mjcf(

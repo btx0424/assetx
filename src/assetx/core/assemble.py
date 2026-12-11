@@ -5,7 +5,12 @@ from pathlib import Path
 import mujoco
 from scipy.spatial.transform import Rotation as sRot
 
-from assetx.core.asset import JointCfg, MujocoAsset
+from assetx.core.asset import (
+    EditablePose,
+    JointCfg,
+    MujocoAsset,
+    append_editable_pose,
+)
 
 
 def _mesh_file_path(asset: MujocoAsset, mesh_file: str) -> Path:
@@ -30,6 +35,8 @@ def assemble(
     translation: tuple[float, float, float] = (0, 0, 0),
     rotation: tuple[float, float, float] = (0, 0, 0),
     joint_cfg: JointCfg | None = None,
+    *,
+    param: str | None = None,
 ) -> MujocoAsset:
     """Attach ``child`` under ``parent_link`` and return an in-memory asset.
 
@@ -82,6 +89,19 @@ def assemble(
                     break
 
     spec.compile()
+    metadata = dict(parent.metadata)
+    if param is not None:
+        metadata = append_editable_pose(
+            metadata,
+            EditablePose(
+                param=param,
+                kind="body",
+                target=attached_root.name,
+                parent=parent_link,
+                align_to=None,
+                has_rotation=True,
+            ),
+        )
     # xml_path is provenance only; mesh files on the spec are absolute.
     # meshdir="meshes" is the conventional relative layout used by save().
-    return MujocoAsset(parent.xml_path, spec, Path("meshes"))
+    return MujocoAsset(parent.xml_path, spec, Path("meshes"), metadata=metadata)
