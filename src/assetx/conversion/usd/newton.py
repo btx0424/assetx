@@ -20,12 +20,12 @@ from pathlib import Path
 
 from assetx.conversion.usd import postprocess
 
-# The converters' usd-exchange wheels support Python < 3.13.
+# usd-exchange wheels currently support Python < 3.14.
 CONVERTER_PYTHON = "3.12"
 MJCF_CONVERTER_PACKAGE = "mujoco-usd-converter"
-MJCF_CONVERTER_VERSION = "0.6.0"
+MJCF_CONVERTER_VERSION = "0.11.0"
 URDF_CONVERTER_PACKAGE = "urdf-usd-converter"
-URDF_CONVERTER_VERSION = "0.3.3"
+URDF_CONVERTER_VERSION = "0.4.0"
 
 
 def run_in_converter_env(package: str, version: str, cmd: list[str]) -> None:
@@ -49,6 +49,9 @@ def run_in_converter_env(package: str, version: str, cmd: list[str]) -> None:
             "--prerelease=allow",
             "--with",
             f"{package}=={version}",
+            # 2.0+ dropped ObjReader; converters still import tinyobjloader.ObjReader.
+            "--with",
+            "tinyobjloader==2.0.0rc13",
             "--",
             *cmd,
         ],
